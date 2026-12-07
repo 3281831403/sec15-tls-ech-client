@@ -28,7 +28,8 @@ DIGITS = re.compile(r"[0-9]+")
 KEY = re.compile(r"[0-9a-f]{2,64}")
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 TLD = re.compile(r"[a-z]{2,63}")
-ALPN = re.compile(r"[A-Za-z0-9-]{2,16}")
+ALPN = re.compile(r"[a-z0-9-]{2,16}")
+GREASE_MARKS = ("0", "1")
 
 
 def _text(value, limit):
@@ -63,7 +64,7 @@ def canonical_domain(raw):
     if text.endswith("."):
         text = text[:-1]
     text = text.lower()
-    if not 1 <= len(text) < MAX_DOMAIN:
+    if not 1 <= len(text) <= MAX_DOMAIN:
         raise ValueError(ERROR)
     labels = text.split(".")
     if len(labels) < 2:
@@ -148,48 +149,85 @@ def parse_inner(text):
 
 
 def select_config(configs, policy, used):
-    """Pick one configuration by client preference, then by listing order."""
+    """Pick one configuration by client preference, then by listing order.
+
+    A configuration participates when its version appears in the caller's
+    preference order and its suite is inside the caller's allowed suite set.
+    The winner is the eligible configuration in the earliest preference tier;
+    ties inside one tier are resolved by the profile listing order.  The
+    public name of the winner is a session conflict when it was already
+    selected and the caller did not declare reuse.
+    """
+    policy = policy or {}
     prefer = list(policy.get("prefer", VERSIONS))
-    suites = list(policy.get("suites", SUITES))
-    best = None
+    allowed_suites = tuple(policy.get("suites", SUITES))
+    used_names = tuple(used or ())
+    best_index = -1
+    best_key = None
     for index, config in enumerate(configs):
-        if config["ver"] not in prefer or config["suite"] != suites[0]:
+        version = config["ver"]
+        if version not in prefer:
             continue
-        if best is None:
-            best = (prefer.index(config["ver"]), index)
-    if best is None:
+        if config["suite"] not in allowed_suites:
+            continue
+        key = (prefer.index(version), index)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_index = index
+    if best_index == -1:
         return {"index": -1, "reason": "no_match"}
-    chosen = configs[best[1]]
-    if chosen["name"] in used and not policy.get("reuse", False):
+    chosen = configs[best_index]
+    if chosen["name"] in used_names and not policy.get("reuse", False):
         return {"index": -1, "reason": "reused_name"}
-    return {"index": best[1], "reason": ""}
+    return {"index": best_index, "reason": ""}
 
 
 def build_outer(config, outer):
     """Close the outer hello over the selected public name."""
     sni = outer["sni"]
-    if sni != "none" and not config["name"].endswith(sni):
+    if sni != "none" and sni != config["name"]:
         return {"state": "rejected", "reason": "sni_mismatch"}
-    if not 1 <= len(outer["alpn"]) <= 4:
+    alpn = outer["alpn"]
+    if not 1 <= len(alpn) <= 4:
         return {"state": "rejected", "reason": "bad_alpn"}
-    for token in outer["alpn"]:
+    for token in alpn:
         if not ALPN.fullmatch(token):
             return {"state": "rejected", "reason": "bad_alpn"}
-    if not DIGITS.fullmatch(outer["grease"]):
+    if outer["grease"] not in GREASE_MARKS:
         return {"state": "rejected", "reason": "bad_grease"}
     return {"state": "ok", "reason": ""}
 
 
+def _is_ordered_subsequence(inner_tokens, outer_tokens):
+    """True when every inner token appears in outer order, greedily matched."""
+    position = 0
+    outer_len = len(outer_tokens)
+    for token in inner_tokens:
+        while position < outer_len and outer_tokens[position] != token:
+            position += 1
+        if position >= outer_len:
+            return False
+        position += 1
+    return True
+
+
 def check_inner(config, inner, outer):
-    """Close the inner hello over the public name, the suite and the ALPN list."""
+    """Close the inner hello over the public name, the suite and the ALPN list.
+
+    The presented inner name is kept verbatim in the report; the leak test
+    normalises it to lowercase first because the profile public names are
+    canonical lowercase.  The length cap counts every full character of the
+    name (dots included), and the inner ALPN list must be an ordered
+    subsequence of the outer list.
+    """
     name = inner["name"]
-    if name == config["name"]:
+    if name.lower() == config["name"]:
         return {"state": "rejected", "reason": "name_leak", "name": name}
-    if name.count(".") + 1 > config["max"]:
+    if len(name) > config["max"]:
         return {"state": "rejected", "reason": "name_too_long", "name": name}
     if inner["suite"] != config["suite"]:
         return {"state": "rejected", "reason": "suite_mismatch", "name": name}
-    if set(inner["alpn"]) != set(outer["alpn"]):
+    if not _is_ordered_subsequence(inner["alpn"], outer["alpn"]):
         return {"state": "rejected", "reason": "alpn_mismatch", "name": name}
     return {"state": "ok", "reason": "", "name": name}
 
@@ -199,13 +237,18 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         index=-1,
         suite="",
         name="",
         next_state=_summary(state),
     )
     return result
+
+
+def _selected_names(state):
+    selected = _summary(state).get("selected", ())
+    return tuple(selected) if isinstance(selected, (list, tuple)) else ()
 
 
 def process_client(profile_text, outer_text, inner_text, policy=None, state=None):
@@ -227,7 +270,7 @@ def process_client(profile_text, outer_text, inner_text, policy=None, state=None
         inner = parse_inner(inner_text)
     except (TypeError, ValueError):
         return _reject(result, "parse", "malformed_profile", state)
-    chosen = select_config(configs, policy, tuple(_summary(state).get("selected", ())))
+    chosen = select_config(configs, policy, _selected_names(state))
     if chosen["reason"]:
         return _reject(result, "select", chosen["reason"], state)
     config = configs[chosen["index"]]
@@ -238,7 +281,7 @@ def process_client(profile_text, outer_text, inner_text, policy=None, state=None
     if gate["state"] != "ok":
         return _reject(result, "inner", gate["reason"], state)
     next_state = {
-        "selected": tuple(_summary(state).get("selected", ())) + (config["name"],),
+        "selected": _selected_names(state) + (config["name"],),
         "attempts": int(_summary(state).get("attempts", 0)) + 1,
     }
     result.update(
